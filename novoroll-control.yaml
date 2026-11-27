@@ -1,0 +1,222 @@
+# Board: Seeed Studio XIAO ESP32C3
+# Definition: definitions/boards/seeed_xiao_esp32c3/manifest.yaml
+
+esphome:
+  name: garage-door-control
+  friendly_name: Garage Door Control
+
+# Change this depending on your ESP32 variant
+esp32:
+  variant: esp32c3
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: Garage Door Con Fallback Hotspot
+    password: !secret fallback_ssid_password
+
+# Remove this if you're using mDNS
+  use_address: 10.0.0.10
+captive_portal:
+
+# ------------------------------------------------------------------
+# GLOBAL VARIABLES
+# ------------------------------------------------------------------
+
+globals:
+  - id: door_lock_state
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  - id: door_close_override
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: bike_away_at
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+    
+# ------------------------------------------------------------------
+# BLE HUB
+# ------------------------------------------------------------------
+esp32_ble_tracker:
+  id: ble_tracker_hub
+
+# ------------------------------------------------------------------
+binary_sensor:
+# ------------------------------------------------------------------
+# DOOR OPEN ENDSTOP SENSOR
+# ------------------------------------------------------------------
+  - platform: gpio
+    id: door_top
+    name: Door Open Endstop
+
+    pin:
+      number: GPIO8
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+
+    filters:
+      - settle: 5s
+
+# ------------------------------------------------------------------
+# DOOR CLOSED ENDSTOP SENSOR
+# ------------------------------------------------------------------
+  - platform: gpio
+    id: door_bottom
+    name: Door Closed Endstop
+
+    pin:
+      number: GPIO20
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+
+    filters:
+      - settle: 5s
+
+# ------------------------------------------------------------------
+# BLE Presence Detection - Bike Tracker
+# ------------------------------------------------------------------
+  - platform: ble_presence
+    name: Bike Tracker
+    id: sensor_bike_tracker
+    icon: "mdi:motorbike-electric"
+    mac_address: !secret tracker_mac_address
+    device_class: presence
+    ble_hub_id: ble_tracker_hub
+    timeout: 10s
+
+# ------------------------------------------------------------------
+    on_release:
+      - then:
+          - globals.set:
+              id: bike_away_at
+              value: !lambda return millis();
+          - if:
+              # If the door is open, override any "lock" and close the door!
+              # Reset the override when we finish
+              condition:
+                cover.is_open: garage_door
+              then:
+                - globals.set:
+                    id: door_close_override
+                    value: 'true'
+                - cover.close: garage_door
+                - globals.set:
+                    id: door_close_override
+                    value: 'false'
+
+# ------------------------------------------------------------------
+    on_press:
+      - then:
+          - if:
+              condition:
+                # If the bike_away_at is set, and the bike has 
+                # been away for more than 10 minutes (600000ms)
+                lambda: return ((id(bike_away_at) != 0) && (millis() - id(bike_away_at) > 600000));
+              then:
+                - cover.open: garage_door
+          - globals.set:
+              id: bike_away_at
+              value: '0'
+
+# ------------------------------------------------------------------
+switch:
+# ------------------------------------------------------------------
+# AUTOMATION LOCK
+# ------------------------------------------------------------------
+  - platform: template
+    name: Door Lock
+    id: door_lock
+
+    lambda: |-
+      return id(door_lock_state);
+
+    turn_on_action:
+      - lambda: |-
+          id(door_lock_state) = true;
+
+    turn_off_action:
+      - lambda: |-
+          id(door_lock_state) = false;
+
+# ------------------------------------------------------------------
+# DOOR MOTOR TRIGGER
+# ------------------------------------------------------------------
+  - platform: gpio
+    id: door_trigger
+
+    pin: GPIO21
+
+    restore_mode: ALWAYS_OFF
+
+    internal: true
+
+    on_turn_on:
+      then:
+        - delay: 50ms
+        - switch.turn_off: door_trigger
+
+# ------------------------------------------------------------------
+# TRIGGER PULSE
+# ------------------------------------------------------------------
+script:
+  - id: pulse_door_trigger
+    mode: restart
+    then:
+      - switch.turn_on: door_trigger
+
+# ------------------------------------------------------------------
+# GARAGE DOOR COVER
+# ------------------------------------------------------------------
+cover:
+  - platform: feedback
+    name: Garage Door
+    id: garage_door
+    device_class: garage
+    open_duration: 40s
+    close_duration: 40s
+    open_endstop: door_top
+    close_endstop: door_bottom
+    max_duration: 45s
+
+    open_action:
+      - if:
+          condition:
+          # Only pulse the door trigger to open the door if the door
+          # is not "locked" and the door is actually closed!
+            lambda: |-
+              return !id(door_lock_state)
+                  && id(door_bottom).state;
+          then:
+            - script.execute: pulse_door_trigger
+
+    close_action:
+      - if:
+          condition:
+          # Only pulse the door trigger to close the door if the door
+          # is not "locked" or the door close override is active
+          # and the door is actually open!
+            lambda: |
+              return (!id(door_lock_state) || (id(door_close_override)))
+                  && id(door_top).state;
+          then:
+            - script.execute: pulse_door_trigger
+
+    stop_action:
+      - logger.log: "Stop requested - no action taken"
